@@ -124,12 +124,15 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
   bool _journeyActive = false;
   bool _sensorAvailable = false;
   bool _sending = false;
+  bool _seeding = false;
   double _currentG = 0.0;
   double _peakSessionG = 0.0;
   double _thresholdG = 1.6;
   final List<double> _recentSamples = List.filled(28, 0.0, growable: true);
   StreamSubscription<UserAccelerometerEvent>? _accelSub;
+  StreamSubscription<Position>? _posSub;
   DateTime _lastTrigger = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastUiSample = DateTime.fromMillisecondsSinceEpoch(0);
   Position? _lastPosition;
   String _gpsStatus = 'GPS optional — tap Start Journey';
   String _journeyId = '';
@@ -143,10 +146,13 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
   RoadSummary? _summary;
   PotholeSeverity? _severityFilter;
   bool _loadingLedger = true;
-  bool _liveConnected = false;
+  bool _streamOk = true;
+  bool _fetchOk = false;
   String? _ledgerError;
   StreamSubscription<PotholeUpdate>? _liveSub;
   Timer? _reconnectTimer;
+
+  bool get _liveConnected => _streamOk && _fetchOk;
 
   @override
   void initState() {
@@ -158,6 +164,7 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
   @override
   void dispose() {
     _accelSub?.cancel();
+    _posSub?.cancel();
     _liveSub?.cancel();
     _reconnectTimer?.cancel();
     _vehicleCtrl.dispose();
@@ -167,15 +174,20 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
 
   void _subscribeLive() {
     _liveSub?.cancel();
-    setState(() => _liveConnected = true);
+    _streamOk = true;
     _liveSub = client.pothole.watchLiveUpdates().listen(
-      (_) => _loadLedger(silent: true),
+      (_) {
+        if (mounted && !_streamOk) {
+          setState(() => _streamOk = true);
+        }
+        _loadLedger(silent: true);
+      },
       onError: (_) {
-        if (mounted) setState(() => _liveConnected = false);
+        if (mounted) setState(() => _streamOk = false);
         _scheduleReconnect();
       },
       onDone: () {
-        if (mounted) setState(() => _liveConnected = false);
+        if (mounted) setState(() => _streamOk = false);
         _scheduleReconnect();
       },
     );
@@ -205,11 +217,14 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
         _events = results[0] as List<PotholeEvent>;
         _summary = results[1] as RoadSummary;
         _loadingLedger = false;
+        _fetchOk = true;
+        _ledgerError = null;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _loadingLedger = false;
+        _fetchOk = false;
         _ledgerError = '$e';
       });
     }
@@ -218,7 +233,9 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
   Future<void> _toggleJourney() async {
     if (_journeyActive) {
       await _accelSub?.cancel();
+      await _posSub?.cancel();
       _accelSub = null;
+      _posSub = null;
       if (mounted) {
         setState(() {
           _journeyActive = false;
@@ -230,9 +247,10 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
 
     _journeyId = 'J-${DateTime.now().millisecondsSinceEpoch % 100000}';
     _peakSessionG = 0.0;
+    _lastPosition = null;
     _sessionLog.clear();
 
-    // Optional GPS lock for Google Maps / govt GeoJSON coordinates.
+    // Optional live GPS stream for accurate Google Maps / govt GeoJSON coordinates.
     unawaited(_acquireGps());
 
     try {
@@ -245,23 +263,31 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
                 event.x * event.x + event.y * event.y + event.z * event.z,
               );
               final g = magMs2 / 9.80665;
-              if (!mounted) return;
-              setState(() {
-                _sensorAvailable = true;
-                _currentG = g;
-                if (g > _peakSessionG) _peakSessionG = g;
-                _recentSamples.add(g.clamp(0.0, 4.0));
-                if (_recentSamples.length > 28) {
-                  _recentSamples.removeAt(0);
-                }
-              });
+              if (!g.isFinite || !mounted) return;
 
-              if (g >= _thresholdG) {
-                final now = DateTime.now();
-                if (now.difference(_lastTrigger).inMilliseconds >= 1800) {
-                  _lastTrigger = now;
-                  unawaited(_sendTremble(g));
-                }
+              final now = DateTime.now();
+              // Always evaluate every sample for spikes; throttle UI repaints to ~10 Hz.
+              if (!_sensorAvailable ||
+                  now.difference(_lastUiSample).inMilliseconds >= 100 ||
+                  g >= _thresholdG) {
+                _lastUiSample = now;
+                setState(() {
+                  _sensorAvailable = true;
+                  _currentG = g;
+                  if (g > _peakSessionG) _peakSessionG = g;
+                  _recentSamples.add(g.clamp(0.0, 4.0));
+                  if (_recentSamples.length > 28) {
+                    _recentSamples.removeAt(0);
+                  }
+                });
+              } else if (g > _peakSessionG) {
+                _peakSessionG = g;
+              }
+
+              if (g >= _thresholdG &&
+                  now.difference(_lastTrigger).inMilliseconds >= 1800) {
+                _lastTrigger = now;
+                unawaited(_sendTremble(g));
               }
             },
             onError: (_) {
@@ -269,10 +295,10 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
             },
           );
     } catch (_) {
-      setState(() => _sensorAvailable = false);
+      if (mounted) setState(() => _sensorAvailable = false);
     }
 
-    setState(() => _journeyActive = true);
+    if (mounted) setState(() => _journeyActive = true);
   }
 
   Future<void> _acquireGps() async {
@@ -293,29 +319,49 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
         if (mounted) setState(() => _gpsStatus = 'Location denied (optional)');
         return;
       }
+
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
           timeLimit: Duration(seconds: 8),
         ),
       );
-      if (mounted) {
-        setState(() {
-          _lastPosition = pos;
-          _gpsStatus =
-              'GPS locked (${pos.latitude.toStringAsFixed(4)}, ${pos.longitude.toStringAsFixed(4)})';
-        });
-      }
+      if (!mounted) return;
+      setState(() {
+        _lastPosition = pos;
+        _gpsStatus =
+            'GPS locked (${pos.latitude.toStringAsFixed(4)}, ${pos.longitude.toStringAsFixed(4)})';
+      });
+
+      await _posSub?.cancel();
+      _posSub =
+          Geolocator.getPositionStream(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 10,
+            ),
+          ).listen(
+            (update) {
+              if (!mounted) return;
+              setState(() {
+                _lastPosition = update;
+                _gpsStatus =
+                    'GPS live (${update.latitude.toStringAsFixed(4)}, ${update.longitude.toStringAsFixed(4)})';
+              });
+            },
+            onError: (_) {
+              if (mounted) setState(() => _gpsStatus = 'GPS stream paused');
+            },
+          );
     } catch (_) {
       if (mounted) setState(() => _gpsStatus = 'GPS unavailable (label mode)');
     }
   }
 
   Future<void> _sendTremble(double gForce, {bool simulated = false}) async {
-    if (_sending) return;
+    if (_sending || !gForce.isFinite) return;
     setState(() => _sending = true);
     try {
-      // Refresh GPS silently if active.
       double? lat = _lastPosition?.latitude;
       double? lng = _lastPosition?.longitude;
       double? speedKmh = _lastPosition != null && _lastPosition!.speed >= 0
@@ -341,6 +387,7 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
 
       if (!mounted) return;
       setState(() {
+        _sessionLog.removeWhere((e) => e.id != null && e.id == saved.id);
         _sessionLog.insert(0, saved);
         _sending = false;
       });
@@ -397,12 +444,24 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
               child: const Text('Close'),
             ),
             ElevatedButton.icon(
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: data));
-                Navigator.of(ctx).pop();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('$title copied to clipboard.')),
-                );
+              onPressed: () async {
+                try {
+                  await Clipboard.setData(ClipboardData(text: data));
+                  if (!ctx.mounted) return;
+                  Navigator.of(ctx).pop();
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('$title copied to clipboard.')),
+                  );
+                } catch (e) {
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      backgroundColor: _Theme.severe,
+                      content: Text('Copy failed: $e'),
+                    ),
+                  );
+                }
               },
               icon: const Icon(Icons.copy_rounded, size: 16),
               label: const Text('Copy'),
@@ -833,12 +892,40 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
                       label: const Text('Export GeoJSON'),
                     ),
                     OutlinedButton.icon(
-                      onPressed: () async {
-                        await client.pothole.seedDemoData();
-                        await _loadLedger();
-                      },
+                      onPressed: _seeding
+                          ? null
+                          : () async {
+                              setState(() => _seeding = true);
+                              try {
+                                final added = await client.pothole
+                                    .seedDemoData();
+                                await _loadLedger(silent: true);
+                                if (!mounted) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      added > 0
+                                          ? 'Loaded $added demo hotspots.'
+                                          : 'Demo hotspots are already loaded.',
+                                    ),
+                                  ),
+                                );
+                              } catch (e) {
+                                if (!mounted) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    backgroundColor: _Theme.severe,
+                                    content: Text('Seed failed: $e'),
+                                  ),
+                                );
+                              } finally {
+                                if (mounted) setState(() => _seeding = false);
+                              }
+                            },
                       icon: const Icon(Icons.add_road_rounded, size: 17),
-                      label: const Text('Load Demo Hotspots'),
+                      label: Text(
+                        _seeding ? 'Loading...' : 'Load Demo Hotspots',
+                      ),
                     ),
                   ],
                 ),
@@ -867,7 +954,34 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
                     ),
                   )
                 else if (_ledgerError != null)
-                  Text('Error loading ledger: $_ledgerError')
+                  Container(
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(
+                      color: _Theme.surface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: _Theme.severe.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        Text(
+                          'Could not reach Serverpod backend.\n$_ledgerError',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: _Theme.severe,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: () => _loadLedger(),
+                          icon: const Icon(Icons.refresh_rounded, size: 16),
+                          label: const Text('Retry'),
+                        ),
+                      ],
+                    ),
+                  )
                 else if (_events.isEmpty)
                   Container(
                     padding: const EdgeInsets.all(24),
@@ -887,12 +1001,32 @@ class _RoadPulseHomeState extends State<RoadPulseHome> {
                     _EventCard(
                       event: e,
                       onStatusChanged: (next) async {
-                        await client.pothole.updateStatus(e.id!, next);
-                        await _loadLedger(silent: true);
+                        try {
+                          await client.pothole.updateStatus(e.id!, next);
+                          await _loadLedger(silent: true);
+                        } catch (err) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              backgroundColor: _Theme.severe,
+                              content: Text('Status update failed: $err'),
+                            ),
+                          );
+                        }
                       },
                       onDelete: () async {
-                        await client.pothole.deleteEvent(e.id!);
-                        await _loadLedger(silent: true);
+                        try {
+                          await client.pothole.deleteEvent(e.id!);
+                          await _loadLedger(silent: true);
+                        } catch (err) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              backgroundColor: _Theme.severe,
+                              content: Text('Delete failed: $err'),
+                            ),
+                          );
+                        }
                       },
                     ),
                     const SizedBox(height: 10),
@@ -946,17 +1080,27 @@ class _Kpi extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              label,
-              style: _Theme.mono(size: 9.5, color: _Theme.muted),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                label,
+                maxLines: 1,
+                style: _Theme.mono(size: 9.5, color: _Theme.muted),
+              ),
             ),
             const SizedBox(height: 4),
-            Text(
-              value,
-              style: _Theme.mono(
-                size: 21,
-                weight: FontWeight.w700,
-                color: color,
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                value,
+                maxLines: 1,
+                style: _Theme.mono(
+                  size: 21,
+                  weight: FontWeight.w700,
+                  color: color,
+                ),
               ),
             ),
           ],
@@ -1038,52 +1182,60 @@ class _EventCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 6,
             children: [
-              Expanded(
-                child: Text(
-                  '$coords · ${event.vehicleLabel}'
-                  '${event.speedKmh != null ? ' · ${event.speedKmh!.toStringAsFixed(0)} km/h' : ''}',
-                  style: const TextStyle(fontSize: 11.5, color: _Theme.muted),
-                ),
+              Text(
+                '$coords · ${event.vehicleLabel}'
+                '${event.speedKmh != null ? ' · ${event.speedKmh!.toStringAsFixed(0)} km/h' : ''}',
+                style: const TextStyle(fontSize: 11.5, color: _Theme.muted),
               ),
-              if (!compact && onStatusChanged != null)
-                DropdownButton<PotholeStatus>(
-                  value: event.status,
-                  isDense: true,
-                  underline: const SizedBox.shrink(),
-                  style: _Theme.mono(
-                    size: 11,
-                    weight: FontWeight.w700,
-                    color: event.status == PotholeStatus.repaired
-                        ? _Theme.ok
-                        : _Theme.copper,
-                  ),
-                  items: PotholeStatus.values
-                      .map(
-                        (s) => DropdownMenuItem(
-                          value: s,
-                          child: Text(s.name.toUpperCase()),
+              if (!compact && (onStatusChanged != null || onDelete != null))
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (onStatusChanged != null)
+                      DropdownButton<PotholeStatus>(
+                        value: event.status,
+                        isDense: true,
+                        underline: const SizedBox.shrink(),
+                        style: _Theme.mono(
+                          size: 11,
+                          weight: FontWeight.w700,
+                          color: event.status == PotholeStatus.repaired
+                              ? _Theme.ok
+                              : _Theme.copper,
                         ),
-                      )
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) onStatusChanged!(v);
-                  },
-                ),
-              if (!compact && onDelete != null)
-                IconButton(
-                  iconSize: 18,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                  onPressed: onDelete,
-                  icon: const Icon(
-                    Icons.delete_outline_rounded,
-                    color: _Theme.severe,
-                  ),
+                        items: PotholeStatus.values
+                            .map(
+                              (s) => DropdownMenuItem(
+                                value: s,
+                                child: Text(s.name.toUpperCase()),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: (v) {
+                          if (v != null) onStatusChanged!(v);
+                        },
+                      ),
+                    if (onDelete != null)
+                      IconButton(
+                        iconSize: 18,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 32,
+                          minHeight: 32,
+                        ),
+                        onPressed: onDelete,
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          color: _Theme.severe,
+                        ),
+                      ),
+                  ],
                 ),
             ],
           ),

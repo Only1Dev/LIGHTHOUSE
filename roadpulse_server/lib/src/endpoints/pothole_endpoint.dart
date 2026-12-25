@@ -32,66 +32,92 @@ class PotholeEndpoint extends Endpoint {
     double? speedKmh,
     String? journeyId,
   }) async {
-    final cleanG = peakGForce.clamp(0.1, 20.0);
+    if (!peakGForce.isFinite) {
+      throw ArgumentError.value(peakGForce, 'peakGForce', 'Must be finite.');
+    }
+    final cleanG = peakGForce.clamp(0.1, 20.0).toDouble();
     final severity = _classifySeverity(cleanG);
-    final cleanRoad = roadLabel.trim().isEmpty
-        ? (latitude != null && longitude != null
-              ? '${latitude.toStringAsFixed(4)}, ${longitude.toStringAsFixed(4)}'
+
+    final hasValidCoords =
+        latitude != null &&
+        longitude != null &&
+        latitude.isFinite &&
+        longitude.isFinite &&
+        latitude >= -90.0 &&
+        latitude <= 90.0 &&
+        longitude >= -180.0 &&
+        longitude <= 180.0;
+    final cleanLat = hasValidCoords ? latitude : null;
+    final cleanLng = hasValidCoords ? longitude : null;
+    final cleanSpeed = speedKmh != null && speedKmh.isFinite && speedKmh >= 0
+        ? speedKmh.clamp(0.0, 300.0).toDouble()
+        : null;
+
+    final rawRoad = _clipText(roadLabel, 120);
+    final cleanRoad = rawRoad.isEmpty
+        ? (hasValidCoords
+              ? '${cleanLat!.toStringAsFixed(4)}, ${cleanLng!.toStringAsFixed(4)}'
               : 'Unmapped Road Segment')
-        : roadLabel.trim();
-    final cleanVehicle = vehicleLabel.trim().isEmpty
-        ? 'Survey Vehicle'
-        : vehicleLabel.trim();
+        : rawRoad;
+    final rawVehicle = _clipText(vehicleLabel, 60);
+    final cleanVehicle = rawVehicle.isEmpty ? 'Survey Vehicle' : rawVehicle;
+    final rawJourney = journeyId == null ? '' : _clipText(journeyId, 64);
+    final cleanJourney = rawJourney.isEmpty ? null : rawJourney;
     final now = DateTime.now().toUtc();
 
-    // Cluster nearby repeat hits (~45m radius) when GPS coordinates exist.
-    if (latitude != null && longitude != null) {
-      final recent = await PotholeEvent.db.find(
+    // Cluster nearby repeat hits (~45m radius) directly in PostgreSQL.
+    if (cleanLat != null && cleanLng != null) {
+      const latDelta = 0.0004;
+      final cosLat = math
+          .cos(cleanLat * math.pi / 180.0)
+          .abs()
+          .clamp(0.15, 1.0);
+      final lngDelta = latDelta / cosLat;
+
+      final nearby = await PotholeEvent.db.find(
         session,
-        where: (t) => t.status.notEquals(PotholeStatus.repaired),
+        where: (t) =>
+            t.status.notEquals(PotholeStatus.repaired) &
+            t.latitude.between(cleanLat - latDelta, cleanLat + latDelta) &
+            t.longitude.between(cleanLng - lngDelta, cleanLng + lngDelta),
         orderBy: (t) => t.lastHitAt.desc(),
-        limit: 100,
+        limit: 25,
       );
-      for (final existing in recent) {
-        final exLat = existing.latitude;
-        final exLng = existing.longitude;
-        if (exLat == null || exLng == null) continue;
-        if ((exLat - latitude).abs() <= 0.0004 &&
-            (exLng - longitude).abs() <= 0.0004) {
-          final mergedPeak = math.max(existing.peakGForce, cleanG);
-          final mergedSeverity = _classifySeverity(mergedPeak);
-          final updated = await PotholeEvent.db.updateRow(
-            session,
-            existing.copyWith(
-              hitCount: existing.hitCount + 1,
-              peakGForce: mergedPeak,
-              severity: mergedSeverity,
-              lastHitAt: now,
-              speedKmh: speedKmh ?? existing.speedKmh,
-            ),
-          );
-          await session.messages.postMessage(
-            _channel,
-            PotholeUpdate(eventId: updated.id!, action: 'clustered'),
-          );
-          return updated;
-        }
+      if (nearby.isNotEmpty) {
+        final existing = nearby.first;
+        final mergedPeak = math.max(existing.peakGForce, cleanG);
+        final mergedSeverity = _classifySeverity(mergedPeak);
+        final updated = await PotholeEvent.db.updateRow(
+          session,
+          existing.copyWith(
+            hitCount: existing.hitCount + 1,
+            peakGForce: mergedPeak,
+            severity: mergedSeverity,
+            lastHitAt: now,
+            speedKmh: cleanSpeed ?? existing.speedKmh,
+          ),
+        );
+        await session.messages.postMessage(
+          _channel,
+          PotholeUpdate(eventId: updated.id!, action: 'clustered'),
+        );
+        return updated;
       }
     }
 
     final created = await PotholeEvent.db.insertRow(
       session,
       PotholeEvent(
-        latitude: latitude,
-        longitude: longitude,
+        latitude: cleanLat,
+        longitude: cleanLng,
         peakGForce: cleanG,
         severity: severity,
-        speedKmh: speedKmh,
+        speedKmh: cleanSpeed,
         roadLabel: cleanRoad,
         vehicleLabel: cleanVehicle,
         status: PotholeStatus.reported,
         hitCount: 1,
-        journeyId: journeyId,
+        journeyId: cleanJourney,
         createdAt: now,
         lastHitAt: now,
       ),
@@ -122,7 +148,7 @@ class PotholeEndpoint extends Endpoint {
 
   /// Returns fleet/municipality summary KPIs.
   Future<RoadSummary> getSummary(Session session) async {
-    final all = await PotholeEvent.db.find(session, limit: 500);
+    final all = await PotholeEvent.db.find(session, limit: 5000);
     var severe = 0;
     var moderate = 0;
     var minor = 0;
@@ -192,7 +218,7 @@ class PotholeEndpoint extends Endpoint {
     final rows = await PotholeEvent.db.find(
       session,
       orderBy: (t) => t.lastHitAt.desc(),
-      limit: 500,
+      limit: 5000,
     );
 
     final buf = StringBuffer()
@@ -227,7 +253,7 @@ class PotholeEndpoint extends Endpoint {
     final rows = await PotholeEvent.db.find(
       session,
       orderBy: (t) => t.lastHitAt.desc(),
-      limit: 500,
+      limit: 5000,
     );
 
     final features = <Map<String, dynamic>>[];
@@ -314,14 +340,25 @@ class PotholeEndpoint extends Endpoint {
       ),
     ];
 
+    var inserted = 0;
     for (final s in samples) {
+      final exists = await PotholeEvent.db.findFirstRow(
+        session,
+        where: (t) =>
+            t.roadLabel.equals(s.roadLabel) &
+            t.vehicleLabel.equals(s.vehicleLabel),
+      );
+      if (exists != null) continue;
       await PotholeEvent.db.insertRow(session, s);
+      inserted++;
     }
-    await session.messages.postMessage(
-      _channel,
-      PotholeUpdate(eventId: 0, action: 'created'),
-    );
-    return samples.length;
+    if (inserted > 0) {
+      await session.messages.postMessage(
+        _channel,
+        PotholeUpdate(eventId: 0, action: 'created'),
+      );
+    }
+    return inserted;
   }
 
   static PotholeSeverity _classifySeverity(double g) {
@@ -339,8 +376,18 @@ class PotholeEndpoint extends Endpoint {
     return (e.peakGForce * sevWeight) + (e.hitCount * 0.8);
   }
 
+  static String _clipText(String raw, int maxLen) {
+    final cleaned = raw.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
+    if (cleaned.length <= maxLen) return cleaned;
+    return cleaned.substring(0, maxLen).trim();
+  }
+
   static String _csvCell(String raw) {
-    final escaped = raw.replaceAll('"', '""');
+    var clean = raw.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
+    if (clean.isNotEmpty && '=+-@'.contains(clean[0])) {
+      clean = "'$clean";
+    }
+    final escaped = clean.replaceAll('"', '""');
     return '"$escaped"';
   }
 }
