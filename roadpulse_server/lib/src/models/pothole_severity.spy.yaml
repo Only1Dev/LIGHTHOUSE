@@ -1,0 +1,5 @@
+enum: PotholeSeverity
+values:
+  - minor
+  - moderate
+  - severe

@@ -1,0 +1,12 @@
+pothole:
+  - watchLiveUpdates:
+  - reportTremble:
+  - listEvents:
+  - getSummary:
+  - updateStatus:
+  - deleteEvent:
+  - exportGovtCsv:
+  - exportGovtGeoJson:
+  - seedDemoData:
+greeting:
+  - hello:

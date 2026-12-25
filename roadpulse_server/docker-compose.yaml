@@ -1,0 +1,30 @@
+services:
+  # Development services
+  postgres:
+    image: ghcr.io/serverpod/postgres:16
+    ports:
+      - "8090:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: roadpulse
+      POSTGRES_PASSWORD: "j6ZS7e-3OKRVeNYC-EH0lxBAXcjj1xlo"
+    volumes:
+      - roadpulse_data:/var/lib/postgresql/data
+
+
+  # Test services
+  postgres_test:
+    image: ghcr.io/serverpod/postgres:16
+    ports:
+      - "9090:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: roadpulse_test
+      POSTGRES_PASSWORD: "4BUfCKSTVkvbX_tIgtCIPgVkXAyAFwgq"
+    volumes:
+      - roadpulse_test_data:/var/lib/postgresql/data
+
+
+volumes:
+  roadpulse_data:
+  roadpulse_test_data:

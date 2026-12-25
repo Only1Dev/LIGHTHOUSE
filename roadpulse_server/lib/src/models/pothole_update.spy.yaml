@@ -1,0 +1,4 @@
+class: PotholeUpdate
+fields:
+  eventId: int
+  action: String

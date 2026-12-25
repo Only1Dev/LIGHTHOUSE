@@ -1,0 +1,9 @@
+class: RoadSummary
+fields:
+  totalEvents: int
+  severeCount: int
+  moderateCount: int
+  minorCount: int
+  totalHits: int
+  repairedCount: int
+  avgPeakGForce: double

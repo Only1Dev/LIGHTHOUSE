@@ -1,0 +1,21 @@
+class: PotholeEvent
+table: pothole_event
+fields:
+  latitude: double?
+  longitude: double?
+  peakGForce: double
+  severity: PotholeSeverity
+  speedKmh: double?
+  roadLabel: String
+  vehicleLabel: String
+  status: PotholeStatus, default=reported
+  hitCount: int, default=1
+  journeyId: String?
+  createdAt: DateTime, default=now
+  lastHitAt: DateTime, default=now
+
+indexes:
+  pothole_created_idx:
+    fields: createdAt
+  pothole_severity_status_idx:
+    fields: severity, status
